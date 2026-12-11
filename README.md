@@ -154,6 +154,35 @@ grep -E "offloaded [0-9]+/[0-9]+ layers to GPU" /workspace/logs/server.log
 
 粗算一下理论上限：A3B 每 token 只激活约 3B 参数，IQ4_XS 约 4.5 bpw，即每 token 读约 1.7 GB；864 GB/s ÷ 1.7 GB ≈ 500 tok/s。52 tok/s 只用到约 10%，瓶颈显然不在带宽上限，而在分层 / 上下文 / 后端效率。
 
+## 1M 上下文要多少显存
+
+Qwen4 是**混合线性注意力**：`full_attention_interval = 4`，40 层主干里只有 10 层是 full attention，其余是固定大小的 SSM state（不随长度涨）。加上 `head_count_kv = 2` 的 GQA，KV 增长比同规模 dense 模型小一个量级。
+
+每 token 每 full-attn 层的 KV 值 = `2 (kv heads) × (256 + 256) = 1024`。实测元数据：`block_count=41`、`nextn_predict_layers=1`、`context_length=1048576`。
+
+| KV 精度 | full-attn 层 | KV @1M | 权重 | +buffer | 合计 | 55 GB 显存 |
+|---|---|---|---|---|---|---|
+| f16 | 10（无 MTP） | 21.5 GB | 35.4 GB | 2.0 GB | **58.9 GB** | ❌ 装不下 |
+| f16 | 11（开 MTP） | 23.6 GB | 35.4 GB | 2.0 GB | **61.0 GB** | ❌ 装不下 |
+| q8_0 | 10 | 11.4 GB | 35.4 GB | 2.0 GB | **48.8 GB** | ✅ 余 ~6 GB |
+| q8_0 | 11（开 MTP） | 12.5 GB | 35.4 GB | 2.0 GB | **50.0 GB** | ✅ 余 ~5 GB |
+| q4_0 | 11 | 6.6 GB | 35.4 GB | 2.0 GB | **44.1 GB** | ✅ 余 ~11 GB |
+
+**结论：55 GB 能跑 1M，但 KV 必须量化到 q8_0 或更低，f16 一定爆。**
+
+```bash
+CTX=1048576 NP=1 KV_TYPE=q8_0 bash start_llama.sh   # 单会话吃满 1M
+CTX=262144  NP=1 KV_TYPE=q8_0 bash start_llama.sh   # 先拿 256k 验证再放大
+```
+
+`start_llama.sh` 启动前会打印实测算出来的预算，并用 `rocm-smi` 读真实显存给出"余多少 / 装不下"的判定，不用自己算。
+
+三个坑：
+
+1. **`-c` 是总池，不是每 slot**。`CTX=1048576 NP=4` 时每个 slot 只有 262144，脚本会警告。
+2. **必须 `-fa on`**（脚本默认）。关掉 flash attention 时长上下文的注意力中间量会撑爆显存。
+3. **prefill 很慢**。1M token 的 prompt 在 48 GB 卡上要跑很久，别拿满额上下文做日常对话；`attention.indexer.top_k = 2048` 让生成阶段的每步 attention 只看 2048 个位置，所以 decode 不会随长度线性变慢，但首轮吃掉整段 prompt 的开销跑不掉。
+
 ## 调用
 
 ```bash

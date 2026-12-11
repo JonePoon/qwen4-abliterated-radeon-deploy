@@ -12,6 +12,8 @@
 #   NGL=99                卸载到 GPU 的层数
 #   BATCH=2048            prompt 批大小，影响 prefill 速度
 #   FLASH_ATTN=on         on / off / auto
+#   KV_TYPE=f16           KV cache 精度: f16 / q8_0 / q4_0。跑长上下文必须降，
+#                         1M 上下文下 f16 要 ~23.6 GB，q8_0 只要 ~12.6 GB
 set -uo pipefail
 
 BIN_DIR=/workspace/src/llama_cpp_python-0.3.38/vendor/llama.cpp/build/bin
@@ -31,6 +33,7 @@ NP=${NP:-4}
 NGL=${NGL:-99}
 BATCH=${BATCH:-2048}
 FLASH_ATTN=${FLASH_ATTN:-on}
+KV_TYPE=${KV_TYPE:-f16}
 
 mkdir -p "$LOG_DIR"
 cd "$BIN_DIR" || { echo "找不到编译产物 $BIN_DIR，先跑 deploy_qwen4.sh"; exit 1; }
@@ -58,6 +61,38 @@ else
 fi
 HAS_SPEC=$(./llama-server --help 2>&1 | grep -c -- '--spec-type' || true)
 
+# ---------- 启动前显存预算 ----------
+# Qwen4 是混合线性注意力：只有每 4 层里的 1 层是 full attention，需要有随长度增长的 KV。
+# 每 token 每 full-attn 层 KV 值 = head_count_kv(2) × (key_length 256 + value_length 256) = 1024
+FULL_LAYERS=10          # block_count 41 / full_attention_interval 4 = 10 层主干
+[ "$LOAD_NEXTN" = "1" ] && FULL_LAYERS=11   # nextn 层自己也要一份 KV
+case "$KV_TYPE" in
+  q8_0) KV_BPT=1088 ;;   # 1024 值 × 34/32（32 值一块 34 字节）
+  q4_0) KV_BPT=576  ;;   # 1024 值 × 18/32
+  *)    KV_BPT=2048 ;;   # f16: 1024 值 × 2 字节
+esac
+KV_BYTES=$(( FULL_LAYERS * KV_BPT * CTX ))
+W_BYTES=$(find "$MODEL_DIR" -maxdepth 1 -name 'Qwen4-35B-A3B-Uncensored-AD-IQ4_XS-*.gguf' \
+          -printf '%s\n' 2>/dev/null | awk '{s+=$1} END{print s+0}')
+[ "${W_BYTES:-0}" -eq 0 ] && W_BYTES=$((22629933344 + 12800286912))
+VRAM_B=$(rocm-smi --showmeminfo vram 2>/dev/null | awk '/VRAM Total Memory/{print $NF; exit}')
+[ -z "${VRAM_B:-}" ] && VRAM_B=0
+
+awk -v w="$W_BYTES" -v k="$KV_BYTES" -v c="$CTX" -v l="$FULL_LAYERS" -v t="$KV_TYPE" -v v="$VRAM_B" 'BEGIN{
+  wg=w/1e9; kg=k/1e9; tot=wg+kg+2.0;
+  printf "[budget] 权重 %.1f GB + KV %.1f GB (%s, %d full-attn 层, ctx %d) + buffer ~2.0 GB ≈ %.1f GB\n", wg,kg,t,l,c,tot;
+  if (v>0) {
+    vg=v/1e9;
+    if (tot > vg*0.95) printf "[budget] 显存 %.0f GB -> 装不下，降 KV_TYPE(f16>q8_0>q4_0) 或降 CTX\n", vg;
+    else               printf "[budget] 显存 %.0f GB -> 余 %.1f GB\n", vg, vg-tot;
+  }
+  if (t=="f16" && c > 131072) printf "[warn] f16 KV 在 %d 上下文下要 %.1f GB，建议 KV_TYPE=q8_0\n", c, kg;
+}'
+# -c 是总上下文池，-np 个 slot 平分；要单会话吃满就得 NP=1
+if [ "$NP" -gt 1 ] && [ "$CTX" -gt 131072 ]; then
+  echo "[warn] -c $CTX 是总池，-np $NP 时每个 slot 只有 $((CTX / NP))；单会话要满额请用 NP=1"
+fi
+
 build_args() {
   ARGS=(-m "$MODEL")
   # rank-8 repair 适配器：v6 GGUF 已含共享专家更新，这个适配器是可选输出层，
@@ -66,6 +101,8 @@ build_args() {
   # 视觉投影（默认不下载；USE_MMPROJ=1 时由 deploy 脚本拉取）
   [ -f "$MMPROJ" ] && ARGS+=(--mmproj "$MMPROJ")
   ARGS+=(--host 127.0.0.1 --port 8080 -ngl "$NGL" -c "$CTX" -np "$NP" -b "$BATCH" --jinja)
+  # 长上下文靠 KV 量化压显存；f16 是 llama.cpp 默认值，不用显式传
+  [ "$KV_TYPE" != "f16" ] && ARGS+=(-ctk "$KV_TYPE" -ctv "$KV_TYPE")
   ARGS+=("${SAMPLING[@]}" -n 1024 --alias qwen4-35b-uncensored --api-key "$API_KEY")
   [ "$FLASH_ATTN" != "off" ] && ARGS+=(-fa "$FLASH_ATTN")
   # MTP：--nextn 让 blk.40.nextn.* 真正加载，--spec-type draft-mtp 让投机引擎去用它
@@ -114,7 +151,7 @@ echo "--- 投机/加速状态（日志摘要） ---"
 grep -iE "speculative|spec-type|mtp|nextn|draft|flash.?attn|offload" "$LOG" | tail -8
 echo "--- 汇总 ---"
 echo "model=$(basename "$MODEL")  lora=$( [ -f "$REPAIR" ] && basename "$REPAIR" || echo none )  mmproj=$( [ -f "$MMPROJ" ] && echo yes || echo no )"
-echo "spec=$SPEC_TYPE  nextn=$LOAD_NEXTN  ctx=$CTX  np=$NP  batch=$BATCH  fa=$FLASH_ATTN"
+echo "spec=$SPEC_TYPE  nextn=$LOAD_NEXTN  ctx=$CTX  np=$NP  batch=$BATCH  fa=$FLASH_ATTN  kv=$KV_TYPE"
 echo "api key: $KEY_FILE  (curl 时用 -H \"Authorization: Bearer \$(cat $KEY_FILE)\")"
 echo
 echo "测速建议："
