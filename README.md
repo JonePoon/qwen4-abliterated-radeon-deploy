@@ -88,11 +88,26 @@ tail -f /workspace/logs/server.log
 ## 调用
 
 ```bash
+API_KEY=$(cat /workspace/api.key)   # start_llama.sh 首次运行时自动生成
+
 curl http://127.0.0.1:8080/v1/chat/completions \
-  -H "Authorization: Bearer sk-qwen4-rc-9f3a7c2e5b1d4a68" \
+  -H "Authorization: Bearer $API_KEY" \
   -H "Content-Type: application/json" \
   -d "{\"model\":\"qwen4-35b-uncensored\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}"
 ```
+
+API Key 取值顺序：`$LLAMA_API_KEY` 环境变量 → `/workspace/api.key` → 自动生成随机值并落盘（`umask 077`）。仓库里不含任何 key。
+
+> **安全提示（上游遗留问题）**：上游仓库的 `start_llama.sh` 把一个真实可用的 API key 明文提交进了 git 历史。本 fork 的新提交已改为运行时生成/读取，但那条历史提交仍然带着它。如果那个 key 属于你，建议立即到对应服务轮换；想从 fork 历史里彻底抹掉，可执行：
+>
+> ```bash
+> git filter-branch --force --tree-filter \
+>   'sed -i "s/--api-key sk-[A-Za-z0-9_-]*/--api-key REDACTED/" start_llama.sh 2>/dev/null || true' \
+>   -- --all
+> git push --force origin main
+> ```
+>
+> 注意这会改写提交 hash，fork 与 upstream 不再可逐提交对比。
 
 服务端默认采样（官方 AD-IQ4_XS 长上下文思考预设，客户端可逐请求覆盖）：
 

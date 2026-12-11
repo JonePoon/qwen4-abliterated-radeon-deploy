@@ -16,6 +16,19 @@ mkdir -p "$LOG_DIR"
 cd "$BIN_DIR" || { echo "找不到编译产物 $BIN_DIR，先跑 deploy_qwen4.sh"; exit 1; }
 [ -f "$MODEL" ] || { echo "找不到模型分片 $MODEL，先跑 deploy_qwen4.sh"; exit 1; }
 
+# API Key：优先取 LLAMA_API_KEY 环境变量，其次 /workspace/api.key，
+# 都没有就生成一个随机 key 落盘复用。绝不把 key 写进仓库。
+KEY_FILE=/workspace/api.key
+if [ -n "${LLAMA_API_KEY:-}" ]; then
+  API_KEY=$LLAMA_API_KEY
+elif [ -s "$KEY_FILE" ]; then
+  API_KEY=$(cat "$KEY_FILE")
+else
+  API_KEY=$(head -c 48 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | head -c 40)
+  ( umask 077; printf '%s' "$API_KEY" > "$KEY_FILE" )
+  echo "[info] 已生成随机 API Key -> $KEY_FILE"
+fi
+
 pkill -f llama-server 2>/dev/null
 sleep 1
 
@@ -40,9 +53,10 @@ nohup ./llama-server \
   -ngl 99 -c 32768 --jinja \
   "${SAMPLING[@]}" -n 1024 \
   --alias qwen4-35b-uncensored \
-  --api-key sk-qwen4-rc-9f3a7c2e5b1d4a68 \
+  --api-key "$API_KEY" \
   > "$LOG_DIR/server.log" 2>&1 &
 
 echo $! > /workspace/server.pid
 echo "started pid=$(cat /workspace/server.pid)  model=$(basename "$MODEL")"
 echo "lora=$( [ -f "$REPAIR" ] && basename "$REPAIR" || echo none )  mmproj=$( [ -f "$MMPROJ" ] && echo yes || echo no )"
+echo "api key: $KEY_FILE  (curl 时用 -H \"Authorization: Bearer \$(cat $KEY_FILE)\")"
