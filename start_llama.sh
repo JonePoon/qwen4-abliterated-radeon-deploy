@@ -7,8 +7,9 @@
 #                         （本 GGUF 实测含 6 个 nextn 张量，无需额外 draft 文件）。
 #                         其他可选: none / ngram-simple / ngram-mod / draft-dflash / draft-eagle3
 #   LOAD_NEXTN=1          加载 MTP/NextN 层，draft-mtp 的前置条件
-#   CTX=32768             上下文长度（越小越容易把全部层留在显存里）
-#   NP=4                  并行 slot 数（聚合吞吐 ≈ 单流 × NP，但每个 slot 分 KV）
+#   CTX=262144            上下文长度，默认 256K（f16 KV 下约 43 GB，48 GB 卡也放得下）。
+#                         要更长：KV_TYPE=q8_0 可到 1M；要更稳：CTX=131072
+#   NP=1                  并行 slot 数。1 = 单会话独占全部 CTX；设 >1 会平分上下文池
 #   NGL=99                卸载到 GPU 的层数
 #   BATCH=2048            prompt 批大小，影响 prefill 速度
 #   FLASH_ATTN=on         on / off / auto
@@ -28,8 +29,8 @@ MMPROJ=$MODEL_DIR/mmproj-Qwen4-35B-A3B-F16.gguf
 
 SPEC_TYPE=${SPEC_TYPE:-draft-mtp}
 LOAD_NEXTN=${LOAD_NEXTN:-1}
-CTX=${CTX:-32768}
-NP=${NP:-4}
+CTX=${CTX:-262144}
+NP=${NP:-1}
 NGL=${NGL:-99}
 BATCH=${BATCH:-2048}
 FLASH_ATTN=${FLASH_ATTN:-on}
@@ -61,32 +62,58 @@ else
 fi
 HAS_SPEC=$(./llama-server --help 2>&1 | grep -c -- '--spec-type' || true)
 
-# ---------- 启动前显存预算 ----------
+# ---------- 启动前显存预算 + 自动降级 ----------
 # Qwen4 是混合线性注意力：只有每 4 层里的 1 层是 full attention，需要有随长度增长的 KV。
 # 每 token 每 full-attn 层 KV 值 = head_count_kv(2) × (key_length 256 + value_length 256) = 1024
 FULL_LAYERS=10          # block_count 41 / full_attention_interval 4 = 10 层主干
 [ "$LOAD_NEXTN" = "1" ] && FULL_LAYERS=11   # nextn 层自己也要一份 KV
-case "$KV_TYPE" in
-  q8_0) KV_BPT=1088 ;;   # 1024 值 × 34/32（32 值一块 34 字节）
-  q4_0) KV_BPT=576  ;;   # 1024 值 × 18/32
-  *)    KV_BPT=2048 ;;   # f16: 1024 值 × 2 字节
-esac
-KV_BYTES=$(( FULL_LAYERS * KV_BPT * CTX ))
+
+kv_bytes() {   # 用当前 KV_TYPE / CTX 算 KV 字节数
+  local bpt
+  case "$KV_TYPE" in
+    q8_0) bpt=1088 ;;   # 1024 值 × 34/32（32 值一块 34 字节）
+    q4_0) bpt=576  ;;   # 1024 值 × 18/32
+    *)    bpt=2048 ;;   # f16: 1024 值 × 2 字节
+  esac
+  echo $(( FULL_LAYERS * bpt * CTX ))
+}
+tot_gb() {   # 权重 + KV + buffer 的粗估总量
+  awk -v w="$W_BYTES" -v k="$(kv_bytes)" 'BEGIN{printf "%.2f", (w+k)/1e9 + 2.0}'
+}
+
 W_BYTES=$(find "$MODEL_DIR" -maxdepth 1 -name 'Qwen4-35B-A3B-Uncensored-AD-IQ4_XS-*.gguf' \
           -printf '%s\n' 2>/dev/null | awk '{s+=$1} END{print s+0}')
 [ "${W_BYTES:-0}" -eq 0 ] && W_BYTES=$((22629933344 + 12800286912))
 VRAM_B=$(rocm-smi --showmeminfo vram 2>/dev/null | awk '/VRAM Total Memory/{print $NF; exit}')
 [ -z "${VRAM_B:-}" ] && VRAM_B=0
 
+# 读得到真实显存就自动挑一个装得下的 KV 精度，避免开到一半 OOM
+if [ "$VRAM_B" -gt 0 ]; then
+  VRAM_GB=$(awk -v v="$VRAM_B" 'BEGIN{printf "%.2f", v/1e9}')
+  while :; do
+    TOT_GB=$(tot_gb)
+    if awk -v t="$TOT_GB" -v v="$VRAM_GB" 'BEGIN{exit !(t <= v*0.95)}'; then break; fi
+    case "$KV_TYPE" in
+      f16)  echo "[warn] f16 KV 装不下（${TOT_GB} GB > ${VRAM_GB} GB 的 95%），自动降级到 q8_0"; KV_TYPE=q8_0 ;;
+      q8_0) echo "[warn] q8_0 KV 仍装不下（${TOT_GB} GB），自动降级到 q4_0"; KV_TYPE=q4_0 ;;
+      *)
+        echo "[error] 连 q4_0 都装不下（${TOT_GB} GB > ${VRAM_GB} GB），把 CTX 降到 $((CTX / 2)) 再试"
+        break ;;
+    esac
+  done
+fi
+
+KV_BYTES=$(kv_bytes)
 awk -v w="$W_BYTES" -v k="$KV_BYTES" -v c="$CTX" -v l="$FULL_LAYERS" -v t="$KV_TYPE" -v v="$VRAM_B" 'BEGIN{
   wg=w/1e9; kg=k/1e9; tot=wg+kg+2.0;
   printf "[budget] 权重 %.1f GB + KV %.1f GB (%s, %d full-attn 层, ctx %d) + buffer ~2.0 GB ≈ %.1f GB\n", wg,kg,t,l,c,tot;
   if (v>0) {
     vg=v/1e9;
-    if (tot > vg*0.95) printf "[budget] 显存 %.0f GB -> 装不下，降 KV_TYPE(f16>q8_0>q4_0) 或降 CTX\n", vg;
+    if (tot > vg*0.95) printf "[budget] 显存 %.0f GB -> 装不下\n", vg;
     else               printf "[budget] 显存 %.0f GB -> 余 %.1f GB\n", vg, vg-tot;
+  } else {
+    printf "[budget] 读不到 rocm-smi 显存，跳过自动判定\n";
   }
-  if (t=="f16" && c > 131072) printf "[warn] f16 KV 在 %d 上下文下要 %.1f GB，建议 KV_TYPE=q8_0\n", c, kg;
 }'
 # -c 是总上下文池，-np 个 slot 平分；要单会话吃满就得 NP=1
 if [ "$NP" -gt 1 ] && [ "$CTX" -gt 131072 ]; then

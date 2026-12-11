@@ -116,10 +116,25 @@ blk.40.nextn.hc_head_up.weight
 |---|---|---|
 | `SPEC_TYPE` | `draft-mtp` | `none` / `ngram-simple` / `ngram-mod` / `draft-mtp` / `draft-dflash` / `draft-eagle3` |
 | `LOAD_NEXTN` | `1` | 加载 MTP 层；设 0 则纯主干推理 |
-| `CTX` | `32768` | 上下文；调小最容易让全部层留在显存 |
-| `NP` | `4` | 并行 slot，聚合吞吐约等于单流 × NP |
+| `CTX` | `262144` | 上下文长度，默认 256K |
+| `NP` | `1` | 并行 slot；1 = 单会话独占全部 CTX，>1 平分上下文池 |
 | `BATCH` | `2048` | prompt 批大小，影响 prefill |
 | `FLASH_ATTN` | `on` | `on` / `off` / `auto` |
+| `KV_TYPE` | `f16` | `f16` / `q8_0` / `q4_0`，长上下文必须降 |
+
+默认是 **256K 上下文 + f16 KV ≈ 43.3 GB**，48 GB 卡也放得下。启动前脚本会读 `rocm-smi` 的真实显存，算一遍权重 + KV + buffer，**装不下就自动降 KV 精度**（f16 → q8_0 → q4_0）再启动，不会开到一半 OOM：
+
+```
+[budget] 权重 35.4 GB + KV 5.9 GB (f16, 11 full-attn 层, ctx 262144) + buffer ~2.0 GB ≈ 43.3 GB
+[budget] 显存 48 GB -> 余 4.7 GB
+```
+
+要恢复多路并发（每 slot 会分到 CTX/NP）：
+
+```bash
+NP=4 CTX=262144 bash start_llama.sh      # 4 路并发，每路 64K
+NP=4 CTX=1048576 KV_TYPE=q8_0 bash start_llama.sh   # 4 路，每路 256K
+```
 
 ```bash
 SPEC_TYPE=none bash start_llama.sh            # 关投机，做对照基线
@@ -171,8 +186,10 @@ Qwen4 是**混合线性注意力**：`full_attention_interval = 4`，40 层主�
 **结论：55 GB 能跑 1M，但 KV 必须量化到 q8_0 或更低，f16 一定爆。**
 
 ```bash
-CTX=1048576 NP=1 KV_TYPE=q8_0 bash start_llama.sh   # 单会话吃满 1M
-CTX=262144  NP=1 KV_TYPE=q8_0 bash start_llama.sh   # 先拿 256k 验证再放大
+bash start_llama.sh                              # 默认 256K + f16，43.3 GB，最稳
+CTX=524288 KV_TYPE=f16 bash start_llama.sh       # 512K + fp16，49.2 GB
+CTX=1048576 KV_TYPE=q8_0 bash start_llama.sh     # 1M + q8_0，50.0 GB
+CTX=1048576 KV_TYPE=q4_0 bash start_llama.sh     # 1M，显存紧张时用，44.1 GB
 ```
 
 `start_llama.sh` 启动前会打印实测算出来的预算，并用 `rocm-smi` 读真实显存给出"余多少 / 装不下"的判定，不用自己算。
