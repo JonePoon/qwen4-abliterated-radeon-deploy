@@ -1,16 +1,36 @@
 #!/bin/bash
 # 启动 Qwen4-35B-A3B-Uncensored (AtomicChat AD-IQ4_XS, 2 分片)
 # 基座已含反审查编辑；repair LoRA 与视觉投影存在时自动挂载。
+#
+# 加速相关环境变量（都有默认值，按需覆盖）:
+#   SPEC_TYPE=draft-mtp   投机解码类型。draft-mtp 用模型自带的 blk.40.nextn.* 层做草稿
+#                         （本 GGUF 实测含 6 个 nextn 张量，无需额外 draft 文件）。
+#                         其他可选: none / ngram-simple / ngram-mod / draft-dflash / draft-eagle3
+#   LOAD_NEXTN=1          加载 MTP/NextN 层，draft-mtp 的前置条件
+#   CTX=32768             上下文长度（越小越容易把全部层留在显存里）
+#   NP=4                  并行 slot 数（聚合吞吐 ≈ 单流 × NP，但每个 slot 分 KV）
+#   NGL=99                卸载到 GPU 的层数
+#   BATCH=2048            prompt 批大小，影响 prefill 速度
+#   FLASH_ATTN=on         on / off / auto
 set -uo pipefail
 
 BIN_DIR=/workspace/src/llama_cpp_python-0.3.38/vendor/llama.cpp/build/bin
 MODEL_DIR=/workspace/models/atomicchat-iq4xs
 LORA_DIR=/workspace/models/lora
 LOG_DIR=/workspace/logs
+LOG=$LOG_DIR/server.log
 
 MODEL=$MODEL_DIR/Qwen4-35B-A3B-Uncensored-AD-IQ4_XS-00001-of-00002.gguf
 REPAIR=$LORA_DIR/Qwen4-35B-A3B-Uncensored-Repair-LoRA.gguf
 MMPROJ=$MODEL_DIR/mmproj-Qwen4-35B-A3B-F16.gguf
+
+SPEC_TYPE=${SPEC_TYPE:-draft-mtp}
+LOAD_NEXTN=${LOAD_NEXTN:-1}
+CTX=${CTX:-32768}
+NP=${NP:-4}
+NGL=${NGL:-99}
+BATCH=${BATCH:-2048}
+FLASH_ATTN=${FLASH_ATTN:-on}
 
 mkdir -p "$LOG_DIR"
 cd "$BIN_DIR" || { echo "找不到编译产物 $BIN_DIR，先跑 deploy_qwen4.sh"; exit 1; }
@@ -29,16 +49,6 @@ else
   echo "[info] 已生成随机 API Key -> $KEY_FILE"
 fi
 
-pkill -f llama-server 2>/dev/null
-sleep 1
-
-EXTRA=()
-# rank-8 repair 适配器：v6 GGUF 已含共享专家更新，这个适配器是可选输出层，
-# 官方实测省 19.1% 输出 token / 17.1% 完成时间，4 MB 成本可以忽略。
-[ -f "$REPAIR" ] && EXTRA+=(--lora "$REPAIR")
-# 视觉投影（默认不下载；USE_MMPROJ=1 时由 deploy 脚本拉取）
-[ -f "$MMPROJ" ] && EXTRA+=(--mmproj "$MMPROJ")
-
 # 官方 AD-IQ4_XS 长上下文思考预设；--reasoning-effort 只在支持的新版里存在，先探测
 SAMPLING=(--temp 0.35 --top-k 20 --top-p 0.9 --min-p 0 --repeat-penalty 1)
 if ./llama-server --help 2>&1 | grep -q -- '--reasoning-effort'; then
@@ -46,17 +56,68 @@ if ./llama-server --help 2>&1 | grep -q -- '--reasoning-effort'; then
 else
   echo "[warn] 本版 llama-server 无 --reasoning-effort，跳过该参数"
 fi
+HAS_SPEC=$(./llama-server --help 2>&1 | grep -c -- '--spec-type' || true)
 
-nohup ./llama-server \
-  -m "$MODEL" "${EXTRA[@]}" \
-  --host 127.0.0.1 --port 8080 \
-  -ngl 99 -c 32768 --jinja \
-  "${SAMPLING[@]}" -n 1024 \
-  --alias qwen4-35b-uncensored \
-  --api-key "$API_KEY" \
-  > "$LOG_DIR/server.log" 2>&1 &
+build_args() {
+  ARGS=(-m "$MODEL")
+  # rank-8 repair 适配器：v6 GGUF 已含共享专家更新，这个适配器是可选输出层，
+  # 官方实测省 19.1% 输出 token / 17.1% 完成时间，4 MB 成本可以忽略。
+  [ -f "$REPAIR" ] && ARGS+=(--lora "$REPAIR")
+  # 视觉投影（默认不下载；USE_MMPROJ=1 时由 deploy 脚本拉取）
+  [ -f "$MMPROJ" ] && ARGS+=(--mmproj "$MMPROJ")
+  ARGS+=(--host 127.0.0.1 --port 8080 -ngl "$NGL" -c "$CTX" -np "$NP" -b "$BATCH" --jinja)
+  ARGS+=("${SAMPLING[@]}" -n 1024 --alias qwen4-35b-uncensored --api-key "$API_KEY")
+  [ "$FLASH_ATTN" != "off" ] && ARGS+=(-fa "$FLASH_ATTN")
+  # MTP：--nextn 让 blk.40.nextn.* 真正加载，--spec-type draft-mtp 让投机引擎去用它
+  [ "$LOAD_NEXTN" = "1" ] && ARGS+=(--nextn)
+  [ "$SPEC_TYPE" != "none" ] && [ "$HAS_SPEC" != "0" ] && ARGS+=(--spec-type "$SPEC_TYPE")
+}
 
-echo $! > /workspace/server.pid
-echo "started pid=$(cat /workspace/server.pid)  model=$(basename "$MODEL")"
-echo "lora=$( [ -f "$REPAIR" ] && basename "$REPAIR" || echo none )  mmproj=$( [ -f "$MMPROJ" ] && echo yes || echo no )"
+start_server() {
+  nohup ./llama-server "${ARGS[@]}" > "$LOG" 2>&1 &
+  echo $! > /workspace/server.pid
+}
+
+wait_health() {
+  local pid=$1 i
+  for i in $(seq 1 120); do
+    kill -0 "$pid" 2>/dev/null || return 2
+    curl -sf http://127.0.0.1:8080/health >/dev/null 2>&1 && return 0
+    sleep 2
+  done
+  return 1
+}
+
+pkill -f llama-server 2>/dev/null
+sleep 1
+
+build_args
+start_server
+PID=$(cat /workspace/server.pid)
+echo "[info] 启动中 pid=$PID spec=$SPEC_TYPE nextn=$LOAD_NEXTN ctx=$CTX np=$NP"
+wait_health "$PID"; RC=$?
+
+if [ "$RC" -ne 0 ]; then
+  echo "[warn] 首次启动未就绪 (rc=$RC)，去掉投机参数重试一次（日志见 $LOG）"
+  pkill -f llama-server 2>/dev/null
+  sleep 2
+  SPEC_TYPE=none
+  LOAD_NEXTN=0
+  build_args
+  start_server
+  PID=$(cat /workspace/server.pid)
+  wait_health "$PID"; RC=$?
+  [ "$RC" -eq 0 ] && echo "[info] 已回退到无投机模式" || echo "[error] 回退后仍未就绪，检查 $LOG"
+fi
+
+echo "--- 投机/加速状态（日志摘要） ---"
+grep -iE "speculative|spec-type|mtp|nextn|draft|flash.?attn|offload" "$LOG" | tail -8
+echo "--- 汇总 ---"
+echo "model=$(basename "$MODEL")  lora=$( [ -f "$REPAIR" ] && basename "$REPAIR" || echo none )  mmproj=$( [ -f "$MMPROJ" ] && echo yes || echo no )"
+echo "spec=$SPEC_TYPE  nextn=$LOAD_NEXTN  ctx=$CTX  np=$NP  batch=$BATCH  fa=$FLASH_ATTN"
 echo "api key: $KEY_FILE  (curl 时用 -H \"Authorization: Bearer \$(cat $KEY_FILE)\")"
+echo
+echo "测速建议："
+echo "  1) 单流 decode:  curl -s ... -d '{\"model\":\"qwen4-35b-uncensored\",\"max_tokens\":512,\"messages\":[...]}' 看 timings.predicted_per_second"
+echo "  2) 聚合吞吐:     NP 个并发请求同时打，看总 tok/s"
+echo "  3) prefill:      发一个 8k token 的长 prompt，看 timings.prompt_per_second"

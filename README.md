@@ -85,6 +85,75 @@ tail -f /workspace/logs/server.log
 
 `start_llama.sh` 会自动探测：repair LoRA 存在就挂 `--lora`，mmproj 存在就挂 `--mmproj`，`--reasoning-effort` 不被支持就跳过并打 warning，不会因为参数不认就直接退出。
 
+## 加速
+
+### 这个模型自带 MTP 头，能直接开投机解码
+
+实测本仓库 GGUF 的 `blk.40` 除了常规层，还带 6 个 NextN 张量：
+
+```
+blk.40.nextn.eh_proj.weight
+blk.40.nextn.enorm.weight
+blk.40.nextn.hnorm.weight
+blk.40.nextn.hc_head_down.weight
+blk.40.nextn.hc_head_norm.weight
+blk.40.nextn.hc_head_up.weight
+```
+
+`general.architecture.nextn_predict_layers = 1`、`block_count = 41`（前 40 层是主干，第 41 层就是 MTP 头）。而 llama-cpp-python 0.3.38 里 vendored 的 llama.cpp 已经实现了 `--spec-type draft-mtp`（`common_speculative_type_from_name_map` 里有 `draft-mtp` 条目，`llama.h` 里有 `LLAMA_CONTEXT_TYPE_MTP` / `load_mtp` / `llama_set_nextn_layer_offset`）。
+
+所以**不需要额外下载 draft 模型**，`start_llama.sh` 默认就是：
+
+```bash
+--nextn --spec-type draft-mtp
+```
+
+`--nextn` 让那 6 个 nextn 张量真正加载，`--spec-type draft-mtp` 让投机引擎用它们起草元 token、由主模型验证。启动脚本会在健康检查后打印日志里的 `adding speculative implementation 'draft-mtp'`；如果首次启动失败，会自动去掉投机参数重试一次，不会把部署搞挂。
+
+### 可调的环境变量
+
+| 变量 | 默认 | 作用 |
+|---|---|---|
+| `SPEC_TYPE` | `draft-mtp` | `none` / `ngram-simple` / `ngram-mod` / `draft-mtp` / `draft-dflash` / `draft-eagle3` |
+| `LOAD_NEXTN` | `1` | 加载 MTP 层；设 0 则纯主干推理 |
+| `CTX` | `32768` | 上下文；调小最容易让全部层留在显存 |
+| `NP` | `4` | 并行 slot，聚合吞吐约等于单流 × NP |
+| `BATCH` | `2048` | prompt 批大小，影响 prefill |
+| `FLASH_ATTN` | `on` | `on` / `off` / `auto` |
+
+```bash
+SPEC_TYPE=none bash start_llama.sh            # 关投机，做对照基线
+CTX=8192 NP=1 bash start_llama.sh             # 单流、小上下文，逼全部层上卡
+SPEC_TYPE=ngram-simple bash start_llama.sh    # 代码/模板类重复文本的零成本投机
+```
+
+### "几百 token/s" 通常指的是什么
+
+| 来源 | 说明 | 能否在这台机器上拿到 |
+|---|---|---|
+| **prefill 速度** | 处理 prompt 的速度，通常几百到几千 tok/s，和生成长度无关 | 能。看 `timings.prompt_per_second` |
+| **并发聚合** | 4 个 slot 同时出 token 求和，单流 52 也能到 200+ | 能。看总吞吐 |
+| **投机解码** | MTP / EAGLE3 / draft 模型，decode 1.5–2.5x，取决于接受率 | 能，已默认开 |
+| **更狠的量化** | 内存带宽是 decode 瓶颈，IQ2_XS 24 GB 比 IQ4_XS 35 GB 读得少 | 能，换 `AD-IQ2_XS` |
+| **更强的卡** | MI300X 192 GB HBM3 带宽 ~5.3 TB/s，是 W7900 级 864 GB/s 的 6 倍 | 不能，受硬件限制 |
+| **vLLM / SGLang** | 连续批处理 + CUDA graph，高并发吞吐远高于 llama.cpp | 不能直接，HIP 上生态不同 |
+| **小模型** | 3B/7B dense 本来就几百 tok/s | 不适用，这是 35B MoE |
+
+### 为什么上游只测到 52 tok/s
+
+上游 README 写"显存实测占用约 25.6 GB（llama-server 自动分层）"。模型文件 36.2 GB 只占用 25.6 GB 显存，说明**相当一部分层被放到了 CPU 上**，decode 就被 CPU 带宽拖死了。
+
+先看这一行确认：
+
+```bash
+grep -E "offloaded [0-9]+/[0-9]+ layers to GPU" /workspace/logs/server.log
+```
+
+- `offloaded 41/41` → 全部在 GPU，52 tok/s 就是这个后端的上限，靠 MTP / 小上下文 / 更小量化提
+- `offloaded 25/41` 之类 → 有层在 CPU，降 `CTX`、降 `NP`、或加 `-ngl 99` 让全部上卡，收益可能比投机还大
+
+粗算一下理论上限：A3B 每 token 只激活约 3B 参数，IQ4_XS 约 4.5 bpw，即每 token 读约 1.7 GB；864 GB/s ÷ 1.7 GB ≈ 500 tok/s。52 tok/s 只用到约 10%，瓶颈显然不在带宽上限，而在分层 / 上下文 / 后端效率。
+
 ## 调用
 
 ```bash
